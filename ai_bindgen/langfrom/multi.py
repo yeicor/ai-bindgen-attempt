@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import List
 from typing_extensions import Dict
-from src.ai_bindgen.langfrom.api import LangFrom
+from ai_bindgen.langfrom.api import LangFrom
 
 
 class LangFromMultiple(LangFrom):
@@ -13,9 +13,9 @@ class LangFromMultiple(LangFrom):
     def __init__(self, lang_froms: List[LangFrom]):
         self.langs = lang_froms
 
-    def find_dependency_trees(self, api_files: list[Path]) -> Dict[Path, list[Path]]:
+    def find_dependency_trees(self) -> Dict[Path, list[Path]]:
         combined_tree = {}
         for lang_from in self.langs:
-            tree = lang_from.find_dependency_trees(api_files)
+            tree = lang_from.find_dependency_trees()
             combined_tree.update(tree)
         return combined_tree
