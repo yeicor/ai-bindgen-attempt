@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-bindgen"
+version = "0.1.0"
+description = "Simple AI-powered Godot binding generator using OpenAI"
+authors = [{ name = "AI Bindgen" }]
+readme = "README.md"
+requires-python = ">=3.11,<4.0"
+dependencies = [
+    "libclang>=18.1.1",
+    "click>=8.1.0",
+    "openai>=1.0.0",
+    "pydantic>=2.5.0",
+    "pyyaml>=6.0",
+    "mininterface[basic] (>=1.0.4,<2.0.0)",
+    "jinja2 (>=3.1.6,<4.0.0)",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4.0", "black>=23.12.0", "mypy>=1.8.0"]
+
+[tool.black]
+line-length = 88
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
