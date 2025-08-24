@@ -29,6 +29,7 @@ class GodotGenStep(Enum):
 
 
 GO_BACK_STEP_CMD = "<GO_BACK>"  # Allows the AI to go back to a previous step if it realizes something was wrong
+GO_BACK_RESTART_MAX_ATTEMPTS = 3  # Max number of times the AI can retry the current step before forcing a restart with full context
 
 
 class LangToGodot(LangTo):
@@ -64,15 +65,36 @@ class LangToGodot(LangTo):
         return False
 
     def first_step(self, api_file: Path) -> Optional[LangToGenStep]:
-        step: Optional[LangToGodotGenStep] = LangToGodotGenStep(self, api_file)
-        # In keep mode, detect already generated files and skip their generation steps
+        step: Optional[LangToGodotGenStep] = LangToGodotGenStep(
+            self, api_file, GodotGenStep.HEADER, []
+        )
+        # Add the initial step template to the chat history
+        step.chat_history.append(
+            {
+                "role": "system",
+                "content": _initial_step_template.render(
+                    context={
+                        "header": {
+                            "name": api_file.name,
+                            "content": api_file.read_text(),
+                        }
+                    }
+                ),
+            }
+        )
+        # In keep mode, only skip steps whose output files already exist (ALL OF THEM, REMOVE THEM OTHERWISE due to chat history)
         if self.cfg.old_files == HandleOldFilesOption.keep:
-            while step is not None and step.output_path.exists():
+            missing = False
+            for gen_step in GodotGenStep:
+                if not step.output_path_for_step(gen_step).exists():
+                    missing = True
+                    break
+            if not missing:
                 logger.info(
-                    f"Skipping already existing {step.output_path} in keep mode."
+                    f"All output files for {api_file} already exist, skipping generation."
                 )
-                step = step.delta_step(1, keep_diagnostics=False)
-        return step  # May be None if all steps were skipped
+                return None
+        return step
 
 
 @dataclass
@@ -101,16 +123,31 @@ class LangToGodotGenStep(LangToGenStep):
     diagnostics: List[str] = []
     """Diagnostics from the last code validation attempt (set after is_code_valid())."""
 
+    chat_history: List[ChatCompletionMessageParam]
+    """Chat history of previous messages (including instructions and generated code) to provide context to the AI."""
+
+    changed_task: bool = True
+    """Whether the task has changed and needs re-introducing (new step or going back)."""
+
+    num_attempts: int = 0
+    """Number of retries attempted for this step (to force restarts with context if needed)."""
+
     def __init__(
         self,
         lang: LangToGodot,
         header_path: Path,
-        step: GodotGenStep = GodotGenStep.HEADER,
+        step: GodotGenStep,
+        chat_history: List[ChatCompletionMessageParam],
+        changed_task: bool = True,
+        num_attempts: int = 0,
     ):
         self.lang = lang
         self.header_path = header_path
         self.step = step
         self.diagnostics = []
+        self.chat_history = chat_history or []
+        self.changed_task = changed_task
+        self.num_attempts = num_attempts
 
     @property
     def name(self) -> str:
@@ -158,6 +195,7 @@ class LangToGodotGenStep(LangToGenStep):
                     "Wrap wrapper classes with the same preprocessor directives found in the original header, but do not include the original header's include guard. Only use preprocessor directives for platform-specific or similar conditions.",
                     "Protect the generated header file with a custom ifndef guard. Do not add extra guards to includes or wrap the binding with ifdef of the header file.",
                     "Always link enums to a class; create a dummy class if needed.",
+                    "Avoid generating enums for macros like TRUE_ and FALSE_, unless they are clearly intended to be enums."
                     "Convert constructors to methods named new_, and implement the destructor. Constructors are not static but are bound statically within Godot.",
                     "Use a private pointer to the original C++ object.",
                     "Do not create a wrapper for classes that have no callable methods from Godot other than the constructor.",
@@ -217,72 +255,16 @@ class LangToGodotGenStep(LangToGenStep):
             raise ValueError(f"Unknown step {self.step}")
 
     def get_instructions(self) -> List[ChatCompletionMessageParam]:
-        gen_wrapper_h_path = Path("")
-        gen_wrapper_h = ""
-        if self.step.value >= GodotGenStep.IMPLEMENTATION.value:
-            gen_wrapper_h_path = self.output_path_for_step(GodotGenStep.HEADER)
-            if gen_wrapper_h_path.exists():
-                gen_wrapper_h = gen_wrapper_h_path.read_text()
-
-        gen_wrapper_cpp_path = Path("")
-        gen_wrapper_cpp = ""
-        if self.step.value >= GodotGenStep.XML_DOC.value:
-            gen_wrapper_cpp_path = self.output_path_for_step(
-                GodotGenStep.IMPLEMENTATION
-            )
-            if gen_wrapper_cpp_path.exists():
-                gen_wrapper_cpp = gen_wrapper_cpp_path.read_text()
-
-        gen_code_with_diagnostics = ""
-        if self.diagnostics and self.output_path.exists():
-            gen_code_with_diagnostics = self.output_path.read_text()
-
-        gen_register_types_cpp_path = Path("")
-        gen_register_types_cpp = ""
-        if (
-            self.step.value >= GodotGenStep.REGISTER_TYPES.value
-        ):  # Note: not +1 like others (this is an edit!)
-            gen_register_types_cpp_path = self.output_path_for_step(
-                GodotGenStep.REGISTER_TYPES
-            )
-            gen_register_types_cpp = self.output_path.read_text()
-
-        self.file_gen_config
-        template_vars = {
-            "config": self.__dict__,
-            "context": {
-                "header": {
-                    "name": self.header_path.name,
-                    "content": self.header_path.read_text(),
-                },
-                "gen_wrapper_h": {
-                    "name": gen_wrapper_h_path.name,
-                    "content": gen_wrapper_h,
-                },
-                "gen_wrapper_cpp": {
-                    "name": gen_wrapper_cpp_path.name,
-                    "content": gen_wrapper_cpp,
-                },
-                "gen_code_with_diagnostics": {
-                    "content": gen_code_with_diagnostics,
-                },
-                "gen_register_types_cpp": {
-                    "name": gen_register_types_cpp_path.name,
-                    "content": gen_register_types_cpp,
-                },
-            },
-            "GO_BACK_STEP_CMD": GO_BACK_STEP_CMD,
-        }
-
-        raw_prompt = _ask_ai_for_file_template.render(**template_vars)
-
-        return [
-            {
-                "role": "system",
-                "content": "You are an expert Godot GDExtension developer.",
-            },
-            {"role": "user", "content": raw_prompt},
-        ]
+        template_vars = {"config": self, "GO_BACK_STEP_CMD": GO_BACK_STEP_CMD}
+        raw_prompt = ""
+        if self.changed_task:
+            raw_prompt = _task_only_common_step_template.render(**template_vars)
+        raw_prompt += _diagnostics_only_common_step_template.render(
+            **template_vars
+        )
+        # Append the new user message for this step to the chat history
+        self.chat_history.append({"role": "user", "content": raw_prompt})
+        return self.chat_history
 
     def check_code_valid_and_get_next_step(
         self, generated_code: str
@@ -308,17 +290,28 @@ class LangToGodotGenStep(LangToGenStep):
                 f"Generated empty {_register_types_cpp_path} and {_register_types_h_path} as they did not exist."
             )
 
-        if (
-            GO_BACK_STEP_CMD in generated_code
-        ):  # Allow the AI to go back to a previous step if it realizes something!
+        if GO_BACK_STEP_CMD in generated_code:
+            # Allow the AI to go back to a previous step if it realizes something!
             logger.info(
                 f"AI requested to go back a step from {self.step.name} for {self.output_path}."
             )
             delta_step = -1
-        elif not self._is_code_valid(
-            generated_code
-        ):  # Invalid code, retry same step
-            delta_step = 0
+        elif not self._is_code_valid(generated_code):
+            if self.num_attempts + 1 >= GO_BACK_RESTART_MAX_ATTEMPTS:
+                # Too many attempts, force a restart with full context
+                logger.info(
+                    f"Maximum attempts reached for step {self.step.name} for {self.output_path}, forcing a restart with full context."
+                )
+                self.chat_history.append(
+                    {
+                        "role": "system",
+                        "content": "You have made multiple attempts to fix the code but it is still not valid. Please try again from the first task with the experience learned so far.",
+                    }
+                )
+                # Force a restart with full context
+                delta_step = -self.step.value
+            else:  # Retry the same step
+                delta_step = 0
         else:  # Valid code, go to next step
             delta_step = 1
         return self.delta_step(delta_step, keep_diagnostics=delta_step <= 0)
@@ -387,7 +380,12 @@ class LangToGodotGenStep(LangToGenStep):
         if next_step_value == GodotGenStep.REGISTER_TYPES.value + 1:
             return None
         new_step = LangToGodotGenStep(
-            self.lang, self.header_path, GodotGenStep(next_step_value)
+            self.lang,
+            self.header_path,
+            GodotGenStep(next_step_value),
+            list(self.chat_history),
+            step_diff != 0,
+            (self.num_attempts + 1) if step_diff == 0 else 0,
         )
         if keep_diagnostics:
             new_step.diagnostics = self.diagnostics
@@ -424,67 +422,48 @@ class LangToGodotGenStep(LangToGenStep):
         return missing_headers
 
 
-_ask_ai_for_file_template = Template(
+_initial_step_template = Template(
     """You are creating a Godot GDExtension wrapper that provides direct bindings for the original C++ classes.
-Your answer to this message will be a complete file that is a small part of those generated bindings.
 
-Original C++ header ({{ context.header.name }}):
+You are currently working on creating the wrapper for the following C++ header ({{ context.header.name }}):
 ```cpp
 {{ context.header.content }}
 ```
+""",
+    undefined=StrictUndefined,
+)
 
-{% if context.gen_wrapper_h.name -%}
-You already generated the following code ({{ context.gen_wrapper_h.name }}):
-```cpp
-{{ context.gen_wrapper_h.content }}
-```
-{%- endif %}
-
-{% if context.gen_wrapper_cpp.name -%}
-You also already generated the following code ({{ context.gen_wrapper_cpp.name }}):
-```cpp
-{{ context.gen_wrapper_cpp.content }}
-```
-{%- endif %}
-
-Your next task is to generate the {{ config.file_gen_config.description }} ({{ config.file_gen_config.file_name }}).
+_task_only_common_step_template = Template(
+    """Your next task is to generate the {{ config.file_gen_config.description }} ({{ config.file_gen_config.file_name }}).
 
 Here is an example of the desired output for an unrelated header file:
 ```{{ config.file_gen_config.lang }}
 {{ config.file_gen_config.example_code }}
 ```
-Ignore the copyright and other comments of this example, the documentation should be from the original header.
-
-{% if context.gen_register_types_cpp.name -%}
-The current state of {{ context.gen_register_types_cpp.name }} is:
-```cpp
-{{ context.gen_register_types_cpp.content }}
-```
-{%- endif %}
 
 Your must follow the style of the example while also conforming to these task rules exactly:
 {% for req in config.file_gen_config.rules -%}
 {{ loop.index }}. {{ req }}
 {%- endfor %}
+""",
+    undefined=StrictUndefined,
+)
 
-Generate only the {{ config.file_gen_config.description }} ({{ config.file_gen_config.file_name }}) content wrapped with triple backticks (```{{ config.file_gen_config.lang }}). No need for explanations.
-
-{% if config.diagnostics -%}
-While performing the previously defined task, you generated the following code:
-```{{ config.file_gen_config.lang }}
-{{ context.gen_code_with_diagnostics }}
-```
-
-However, the following issues were found with the generated code:
+_diagnostics_only_common_step_template = Template(
+    """{% if config.diagnostics -%}
+The following issues were found with the generated code:
 {% for diagnostic in config.diagnostics -%}
 - {{ diagnostic }}
 {%- endfor %}
+{%- endif %}
 
 Please fix these issues and write the full contents of the valid file.
-If you realize you made a mistake in a previous step, you can go back to it by including the special command "{{ GO_BACK_STEP_CMD }}" anywhere in the code. This will take you back one step, and you will have to regenerate that file first.
-{%- endif %}""",
+Generate only the {{ config.file_gen_config.description }} ({{ config.file_gen_config.file_name }}) content wrapped with triple backticks (```{{ config.file_gen_config.lang}}). No need for explanations.
+If you realize you made any mistake in a previous step (e.g. generating the header), you can go back one step by including the special command "{{ GO_BACK_STEP_CMD }}" anywhere in the code. This will take you back one step, and you will have to regenerate that file first.
+""",
     undefined=StrictUndefined,
 )
+
 
 _register_types_h_template = Template(
     """#ifndef {{ config.lang.cfg.prefix }}REGISTER_TYPES_H
