@@ -1,4 +1,6 @@
 import shlex
+
+from mininterface.tag.tag_factory import Enum
 from ai_bindgen.langfrom.multi import LangFromMultiple
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +12,9 @@ from openai.types.chat import ChatCompletionMessageParam
 from ai_bindgen.langfrom.api import LangFrom
 import subprocess
 import shutil
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class LangToGenStep:
@@ -27,12 +32,10 @@ class LangToGenStep:
         """
         raise NotImplementedError
 
-    def is_code_valid(self, generated_code: str) -> bool:
-        """Check if the generated code for the step is correct.
-
-        If it is correct, the required output file is written and True is returned.
-        Otherwise, False is returned. get_instructions() will be called again (if enough retries remain) to get new instructions.
-        """
+    def check_code_valid_and_get_next_step(
+        self, generated_code: str
+    ) -> Optional["LangToGenStep"]:
+        """Check if the generated code for the step is correct and decide which step to go to next. If the answer is None, the generation is completed successfully."""
         raise NotImplementedError
 
     def next_step(self) -> Optional["LangToGenStep"]:
@@ -59,6 +62,12 @@ class LangTo:
         raise NotImplementedError
 
 
+class HandleOldFilesOption(Enum):
+    fail = "fail"
+    delete = "delete"
+    keep = "keep"
+
+
 @dataclass
 class LangToConfig:
     """Configuration for the target language generation."""
@@ -71,6 +80,9 @@ class LangToConfig:
 
     build_cmd: Optional[str] = None
     """Command to build the generated bindings (will be run on each step to provide more diagnostics on error)."""
+
+    old_files: HandleOldFilesOption = HandleOldFilesOption.fail
+    """What to do if the output directory already exists. Options are: 'fail' (default) to raise an error, 'delete' to delete all old generated files in it, 'keep' to keep old files (they must be a working subset of the API bindings if it did not change)."""
 
     def to_lang_to(self) -> LangTo:
         raise NotImplementedError
@@ -89,7 +101,7 @@ class LangToConfig:
         if not p.stdout:
             raise ValueError("Failed to capture build command output.")
         for line in iter(p.stdout.readline, b""):
-            print(">>> " + line.rstrip("\r\n"))
+            logger.debug(">>> " + line.rstrip("\r\n"))
             build_logs += line
             if p.poll() is not None:
                 break
@@ -98,23 +110,28 @@ class LangToConfig:
             return f"Build command failed with exit code {retcode}. Here are the full logs:\n{build_logs}"
         return None
 
-    def ask_delete_old_files_and_create_output_dir(self):
+    def handle_old_files(self):
         """Ask the user whether to delete old generated files in the output directory."""
-        if self.output_dir.exists():
-            while True:
-                answer = (
-                    input(
-                        f"Output directory '{self.output_dir}' already exists. Do you want to delete all old generated files in it? [y/n]: "
-                    )
-                    .strip()
-                    .lower()
+        if self.old_files == HandleOldFilesOption.fail:
+            if self.output_dir.exists():
+                raise FileExistsError(
+                    f"Output directory {self.output_dir} already exists. Please remove it or set old_files to 'delete' or 'keep'."
                 )
-                if answer in ("y", "yes"):
-                    shutil.rmtree(self.output_dir)
-                    break
-                elif answer in ("n", "no"):
-                    break
-                else:
-                    print("Please answer 'y' or 'n'.")
+        elif self.old_files == HandleOldFilesOption.delete:
+            if self.output_dir.is_dir():
+                # List contents and delete them (don't delete the directory itself since it may be a symlink/mount point/etc)
+                for item in self.output_dir.iterdir():
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+            else:
+                raise NotADirectoryError(
+                    f"Output directory {self.output_dir} exists and is not a directory. Won't delete."
+                )
+        elif self.old_files == HandleOldFilesOption.keep:
+            pass
+        else:
+            raise ValueError(f"Unknown option for old_files: {self.old_files}")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)

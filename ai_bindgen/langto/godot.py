@@ -8,7 +8,12 @@ from openai.types.chat import ChatCompletionMessageParam
 from typing_extensions import List, Optional
 from ai_bindgen.langfrom.api import LangFrom
 from ai_bindgen.langfrom.cpp import LangFromCpp
-from ai_bindgen.langto.api import LangTo, LangToConfig, LangToGenStep
+from ai_bindgen.langto.api import (
+    HandleOldFilesOption,
+    LangTo,
+    LangToConfig,
+    LangToGenStep,
+)
 from jinja2 import Template
 
 from ai_bindgen.utils import grab_url_contents_cached
@@ -21,6 +26,9 @@ class GodotGenStep(Enum):
     IMPLEMENTATION = 1
     XML_DOC = 2
     REGISTER_TYPES = 3
+
+
+GO_BACK_STEP_CMD = "<GO_BACK>"  # Allows the AI to go back to a previous step if it realizes something was wrong
 
 
 class LangToGodot(LangTo):
@@ -48,7 +56,7 @@ class LangToGodot(LangTo):
         self.example_types_cpp = grab_url_contents_cached(
             "https://raw.githubusercontent.com/godotengine/godot-cpp/refs/heads/master/test/src/register_types.cpp"
         )
-        self.cfg.ask_delete_old_files_and_create_output_dir()
+        self.cfg.handle_old_files()
 
     def _supports_from(self, lang_from: LangFrom) -> bool:
         if isinstance(lang_from, LangFromCpp):
@@ -56,7 +64,15 @@ class LangToGodot(LangTo):
         return False
 
     def first_step(self, api_file: Path) -> Optional[LangToGenStep]:
-        return LangToGodotGenStep(self, api_file)
+        step: Optional[LangToGodotGenStep] = LangToGodotGenStep(self, api_file)
+        # In keep mode, detect already generated files and skip their generation steps
+        if self.cfg.old_files == HandleOldFilesOption.keep:
+            while step is not None and step.output_path.exists():
+                logger.info(
+                    f"Skipping already existing {step.output_path} in keep mode."
+                )
+                step = step.delta_step(1, keep_diagnostics=False)
+        return step  # May be None if all steps were skipped
 
 
 @dataclass
@@ -142,13 +158,19 @@ class LangToGodotGenStep(LangToGenStep):
                     "Instead of String &, use simply String.",
                     "Avoid generating methods for templates."
                     "Add _bind_methods() declaration.",
-                    "Convert constructors to static methods called new and a implement the destructor too.",
+                    "Do NOT define anything in the header, leave that for the implementation file that is done after."
+                    "Protect the whole generated header file with a custom ifndef guard."
+                    "Do NOT add guards when including the original header or wrap the whole binding with an ifdef of the header file, use normal C++ conventions."
+                    "Enums must always be linked to a class, just like in the example, so create a dummy one if needed."
+                    "Convert constructors to methods called new_ and a implement the destructor too. The constructors are NOT static but they are bound statically within godot.",
+                    "Protect any wrapper class with the same preprocessor directives found in the original header.",
                     "Use a private pointer to the original C++ object.",
                     "If a class is useless for whatever reason (i.e. no callable methods from Godot other than constructor), do NOT create a wrapper."
-                    "Protect the whole header file with an ifndef guard."
                     "If you publish an enum and a method uses it, you should use it directly instead of int.",
                     "Keep the API as close as possible to the original, only following conventions like snake case naming for methods and PascalCase for classes.",
                     "Keep the documentation as is, unless there is an additional note important for these bindings.",
+                    # SPECIFIC TO OPENCASCADE (For testing, should be moved to user-defined rules)
+                    "Do NOT add any _HeaderFile include guards",  # It sometimes tries to disable all code with these...
                 ]
                 + self.lang.cfg.rules_h,
             )
@@ -166,7 +188,8 @@ class LangToGodotGenStep(LangToGenStep):
                     "Use ERR_PRINT_ED(m_msg) macros. There is also ERR_FAIL_NULL_V_MSG(m_param, m_retval, m_msg), ERR_FAIL_COND_V_MSG(m_cond, m_retval, m_msg) and similar that should be used where appropriate.",
                     "Delegate all method calls to the original C++ object. Only do minimal conversions of argument and return types when required, for a close to original API binding.",
                     "VariantInternal::get_packed_byte_array does not exist, use VariantInternal::get_byte_array instead.",
-                    # CUSTOM (Testing, should be moved to extra rules)
+                    "Protect any wrapper class with the same preprocessor directives found in the original header."
+                    # SPECIFIC TO OPENCASCADE (For testing, should be moved to user-defined rules)
                     "The exception hierarchy for OpenCASCADE uses Standard_Failure from Standard_Failure.hxx",
                 ]
                 + self.lang.cfg.rules_cpp,
@@ -259,6 +282,7 @@ class LangToGodotGenStep(LangToGenStep):
                     "content": gen_register_types_cpp,
                 },
             },
+            "GO_BACK_STEP_CMD": GO_BACK_STEP_CMD,
         }
 
         raw_prompt = _ask_ai_for_file_template.render(**template_vars)
@@ -266,12 +290,14 @@ class LangToGodotGenStep(LangToGenStep):
         return [
             {
                 "role": "system",
-                "content": "You are an expert Godot GDExtension developer who creates direct bindings without wrapper complexity.",
+                "content": "You are an expert Godot GDExtension developer.",
             },
             {"role": "user", "content": raw_prompt},
         ]
 
-    def is_code_valid(self, generated_code: str) -> bool:
+    def check_code_valid_and_get_next_step(
+        self, generated_code: str
+    ) -> Optional[LangToGenStep]:
         # Check if this is the first time and generate register_types.hxx/cpp if needed
         _register_types_cpp_path = self.output_path_for_step(
             GodotGenStep.REGISTER_TYPES
@@ -293,16 +319,20 @@ class LangToGodotGenStep(LangToGenStep):
                 f"Generated empty {_register_types_cpp_path} and {_register_types_h_path} as they did not exist."
             )
 
-        # FIXME: Allow the AI to go back to a previous step if it realizes something!
-
-        # Call the original method and do some logging
-        if not self._is_code_valid(generated_code):
-            logger.warning(
-                f"Generated code for {self.output_path} is invalid: {self.diagnostics}"
+        if (
+            GO_BACK_STEP_CMD in generated_code
+        ):  # Allow the AI to go back to a previous step if it realizes something!
+            logger.info(
+                f"AI requested to go back a step from {self.step.name} for {self.output_path}."
             )
-            return False
-        logger.debug(f"Generated code for {self.output_path} is valid.")
-        return True
+            delta_step = -1
+        elif not self._is_code_valid(
+            generated_code
+        ):  # Invalid code, retry same step
+            delta_step = 0
+        else:  # Valid code, go to next step
+            delta_step = 1
+        return self.delta_step(delta_step, keep_diagnostics=delta_step <= 0)
 
     def _is_code_valid(self, generated_code: str) -> bool:
         # Write the generated code to the appropriate file
@@ -359,15 +389,20 @@ class LangToGodotGenStep(LangToGenStep):
 
         return len(self.diagnostics) == 0
 
-    def next_step(self) -> Optional["LangToGenStep"]:
-        if self.step == GodotGenStep.REGISTER_TYPES:
+    def delta_step(
+        self, step_diff: int, keep_diagnostics: bool
+    ) -> Optional["LangToGodotGenStep"]:
+        if step_diff == 0:
+            return self
+        next_step_value = self.step.value + step_diff
+        if next_step_value == GodotGenStep.REGISTER_TYPES.value + 1:
             return None
-        next_step_value = self.step.value + 1
-        try:
-            next_step_enum = GodotGenStep(next_step_value)
-        except ValueError:
-            return None
-        return LangToGodotGenStep(self.lang, self.header_path, next_step_enum)
+        new_step = LangToGodotGenStep(
+            self.lang, self.header_path, GodotGenStep(next_step_value)
+        )
+        if keep_diagnostics:
+            new_step.diagnostics = self.diagnostics
+        return new_step
 
     def _validate_binding_headers_included(
         self, register_cpp_content: str
@@ -457,6 +492,7 @@ However, the following issues were found with the generated code:
 {%- endfor %}
 
 Please fix these issues and write the full contents of the valid file.
+If you realize you made a mistake in a previous step, you can go back to it by including the special command "{{ GO_BACK_STEP_CMD }}" anywhere in the code. This will take you back one step, and you will have to regenerate that file first.
 {%- endif %}""",
     undefined=StrictUndefined,
 )

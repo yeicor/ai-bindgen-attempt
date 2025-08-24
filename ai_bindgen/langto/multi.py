@@ -29,21 +29,17 @@ class LangToMultipleGenStep(LangToGenStep):
         """Return instructions for the given step."""
         return self.step.get_instructions()
 
-    def is_code_valid(self, generated_code: str) -> bool:
-        """Check if the generated code for all steps is correct."""
-        return self.step.is_code_valid(generated_code)
-
-    def next_step(self) -> Optional["LangToGenStep"]:
-        """Return the next generation step for the given API file."""
-        next_step = self.step.next_step()
+    def check_code_valid_and_get_next_step(
+        self, generated_code: str
+    ) -> Optional[LangToGenStep]:
+        """Check if the generated code for the step is correct and decide which step to go to next. If the answer is None, the generation is completed successfully."""
+        next_step = self.step.check_code_valid_and_get_next_step(generated_code)
         if next_step is not None:
             return LangToMultipleGenStep(
                 [self.step] + self.pending_first_steps[1:]
             )
-        else:
-            remaining_steps = self.pending_first_steps[
-                1:
-            ]  # Always at least one step if present
+        else:  # Success! Move to next LangToGenStep if any
+            remaining_steps = self.pending_first_steps[1:]  # At least one step
             if not remaining_steps:
                 return None
             return LangToMultipleGenStep(remaining_steps)

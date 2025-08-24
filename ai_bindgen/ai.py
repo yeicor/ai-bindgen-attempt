@@ -29,7 +29,9 @@ class AIConfig:
     """Random seed for reproducibility"""
 
     max_retries: int = 30
-    """Maximum number of retries when generating invalid code"""
+    """Maximum number of attempts for generating valid code for a single API file.
+
+    Note that generators may require multiple fixed attempts per API file, e.g., when generating multiple files one per attempt."""
 
     def generate_code(
         self, messages: Iterable[ChatCompletionMessageParam]
@@ -50,7 +52,7 @@ class AIConfig:
             seed=self.seed,
         )
         raw = response.choices[0].message.content or ""
-        logger.info(f"AI raw response: {raw}")
+        logger.debug(f"AI raw response: {raw}")
 
         # Extract code block if present (supporting multiple formats)
         code = raw  # Default to entire response (unlikely to be correct)

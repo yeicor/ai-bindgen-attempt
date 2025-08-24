@@ -1,92 +1,161 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from typing import Optional, Tuple, List
+import threading
+from typing import Callable, Optional, Tuple, List, Iterator, Set, Dict
 import logging
-from typing_extensions import Dict
 
 logger = logging.getLogger(__name__)
+
+
+class DependencyForest:
+    """
+    Represents a forest of dependency trees for API files.
+    Supports bottom-up exploration as trees are generated.
+    Thread-safe writer-reader interaction: elements can be added after __init__,
+    generator waits for new elements while not marked as complete.
+    """
+
+    dependency_map: Dict[Path, Set[Path]]
+    """Map of file to its dependencies."""
+    length_hint: Optional[int] = None
+    """Expected number of files to process, if known. It does not need to be exact and can be updated over time."""
+    _lock: threading.RLock
+    _condition: threading.Condition
+    _completed: bool
+
+    def __init__(self, dependency_map: Dict[Path, Set[Path]] = {}):
+        self.dependency_map = dependency_map
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._completed = False
+
+    def add(self, file: Path, dependencies: Set[Path]):
+        """
+        Thread-safe method to add a new file and its dependencies.
+        Notifies waiting generator.
+        All dependencies must be known when calling this (not recursively).
+        """
+        with self._condition:
+            assert file not in self.dependency_map, (
+                str(file) + " already in dependency map"
+            )
+            self.dependency_map[file] = dependencies
+            if self.length_hint and len(self.dependency_map) > self.length_hint:
+                self.length_hint = len(self.dependency_map)
+            self._condition.notify_all()
+
+    def mark_completed(self):
+        """
+        Mark the forest as completed. Generator will exit when all elements are processed.
+        """
+        with self._condition:
+            self._completed = True
+            self._condition.notify_all()
+
+    def bottom_up_generator(self) -> Iterator[Tuple[Path, Optional[Path]]]:
+        """
+        Yields (file, latest_dep) in bottom-up order as soon as they are available.
+        Waits for new elements if not marked as completed.
+        latest_dep is the latest dependency (already processed) for the file.
+        Thread-safe: waits for new files/dependencies if not completed.
+        """
+        processed: Set[Path] = set()
+        file_to_latest_dep: Dict[Path, Optional[Path]] = {}
+        processed_order: List[Path] = []
+
+        # We need to keep a local copy of remaining_deps that updates as new files/deps are added
+        with self._lock:
+            remaining_deps = {k: set(v) for k, v in self.dependency_map.items()}
+
+        while True:
+            with self._condition:
+                # Update remaining_deps with any new files/deps
+                for k in self.dependency_map:
+                    if k not in remaining_deps:
+                        remaining_deps[k] = set(self.dependency_map[k])
+
+                # Find all files whose dependencies are all processed
+                ready = [k for k, v in remaining_deps.items() if v <= processed]
+                if self._completed and len(remaining_deps) == 0:
+                    break
+                if not ready:
+                    if self._completed:
+                        ready = [self._break_cycle(remaining_deps)]
+                    else:
+                        # Wait for new elements to be added or completion
+                        self._condition.wait()
+                        continue
+
+            # Yield outside the condition to let the analysis continue
+            for file in ready:
+                # Find latest dependency among already processed files
+                deps = self.dependency_map.get(file, set())
+                latest_dep = None
+                latest_index = -1
+                for dep in deps:
+                    if dep in processed:
+                        idx = processed_order.index(dep)
+                        if idx > latest_index:
+                            latest_index = idx
+                            latest_dep = dep
+                file_to_latest_dep[file] = latest_dep
+                processed.add(file)
+                processed_order.append(file)
+                yield (file, latest_dep)
+                del remaining_deps[file]
+
+    def _break_cycle(self, remaining_deps) -> Path:
+        # If completed but still have unready files, break cycles arbitrarily
+        cycle_start = next(iter(remaining_deps))
+        # Try to detect a cycle for logging
+        cycle = [cycle_start]
+        visited = set(cycle)
+        while True:
+            deps = remaining_deps.get(cycle[-1], set())
+            if not deps:
+                break
+            next_dep = next(iter(deps))
+            if next_dep in visited:
+                cycle_start_index = cycle.index(next_dep)
+                cycle.append(next_dep)
+                cycle = cycle[cycle_start_index:]
+                break
+            cycle.append(next_dep)
+            visited.add(next_dep)
+        logger.warning(
+            f"Cyclic dependency detected in files: {' -> '.join(str(p) for p in cycle)}. Breaking the cycle arbitrarily. This may cause step-by-step validation issues in generated code."
+        )
+        return cycle[0]
 
 
 class LangFrom:
     """Main class that analyzes source code to extract API information."""
 
-    def find_dependency_trees(self) -> Dict[Path, list[Path]]:
-        """Find dependencies between API files returning a tree structure."""
+    def find_dependency_trees(self, dependency_forest: DependencyForest):
+        """Find dependencies between API files building a forest structure. Can be called in a background thread to populate the forest while processing starts."""
         raise NotImplementedError
 
-    def file_processing_order(self) -> list[Tuple[Path, Optional[Path]]]:
-        """Return a list of API files sorted in the order they should be processed, along with how the latest file within that order that has to be processed before each file."""
-        # Process the dependency tree from the leaves up
-        # To do this, we simply order the files topologically and process them backwards (i.e. leaves first)
-        # The ordering is done breath-first to help parallelism in future (helps avoid dependencies between neighbors)
-        logger.info("Analyzing dependency tree...")
-        dependency_tree = self.find_dependency_trees()
-
-        logger.info(
-            f"Sorting dependency tree with {len(dependency_tree)} API files: {list(dependency_tree.items())[0:3]}{'...' if len(dependency_tree) > 3 else ''}"
+    def file_processing_order(
+        self,
+    ) -> Tuple[
+        Iterator[Tuple[Path, Optional[Path]]], Callable[[], Optional[int]]
+    ]:
+        """
+        Returns a generator yielding (file, latest_dep) in the order they should be processed.
+        If a result is already available, yields it instantly.
+        """
+        logger.info("Analyzing dependency tree... (in the background)")
+        dependency_forest = DependencyForest()
+        threading.Thread(
+            target=self.find_dependency_trees,
+            args=(dependency_forest,),
+            daemon=True,
+        ).start()
+        return (
+            dependency_forest.bottom_up_generator(),
+            lambda: dependency_forest.length_hint,
         )
-        topo_sorted_files: List[Path] = (
-            []
-        )  # In breath-first topological order for higher parallelism (though not guaranteed)
-        updateable_deps = {k: set(v) for k, v in dependency_tree.items()}
-        while updateable_deps:
-            # Find all files with no remaining dependencies
-            no_deps = [k for k, v in updateable_deps.items() if not v]
-            logger.debug(
-                f"Out of {len(updateable_deps)} files, found {len(no_deps)} with no remaining dependencies: {no_deps[0:3]}{'...' if len(no_deps) > 3 else ''}"
-            )
-            if not no_deps:  # Find a cycle and break it arbitrarily
-                cycle_start = next(iter(updateable_deps))
-                cycle = [cycle_start]
-                while True:
-                    next_dep = next(iter(updateable_deps[cycle[-1]]))
-                    if next_dep in cycle:
-                        cycle_start_index = cycle.index(next_dep)
-                        cycle.append(next_dep)
-                        cycle = cycle[cycle_start_index:]
-                        break
-                    cycle.append(next_dep)
-                logger.warning(
-                    f"Cyclic dependency detected in files: {' -> '.join(str(p) for p in cycle)}. Breaking the cycle arbitrarily. This may cause step-by-step validation issues in generated code."
-                )
-                no_deps.append(cycle[0])
-            topo_sorted_files.extend(no_deps)
-            for k in no_deps:
-                del updateable_deps[k]
-            for v in updateable_deps.values():
-                v.difference_update(no_deps)
-        logger.info(
-            f"Topological sort order: {topo_sorted_files[0:3]}{'...' if len(topo_sorted_files) > 3 else ''}"
-        )
-
-        # Now, for each file, find the latest file in the order that has to be processed before it
-        # This helps with parallelism
-        file_to_latest_dep: dict[Path, Optional[Path]] = {}
-        file_index = {p: i for i, p in enumerate(topo_sorted_files)}
-        for i, file in enumerate(topo_sorted_files):
-            deps = dependency_tree.get(file, [])
-            latest_dep = None
-            latest_index = -1
-            for dep in deps:
-                if (
-                    dep in file_index
-                    and file_index[dep] < i
-                    and file_index[dep] > latest_index
-                ):
-                    latest_dep = dep
-                    latest_index = file_index[dep]
-            file_to_latest_dep[file] = latest_dep
-
-        # Sanity check: all latest dep should appear before the file itself
-        for i, file in enumerate(topo_sorted_files):
-            latest_dep = file_to_latest_dep[file]
-            if latest_dep is not None and file_index[latest_dep] >= i:
-                raise ValueError(
-                    f"Latest dependency {latest_dep} for file {file} appears after the file itself in the processing order (cycle detected?)"
-                )
-
-        return [(file, file_to_latest_dep[file]) for file in topo_sorted_files]
 
 
 @dataclass
