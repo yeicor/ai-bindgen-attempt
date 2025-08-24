@@ -149,28 +149,23 @@ class LangToGodotGenStep(LangToGenStep):
                 lang="cpp",
                 description="binding header file",
                 rules=[
-                    "Create binding classes that inherit from RefCounted.",
-                    f'Add "{self.lang.cfg.prefix}" prefix to binding class names.',
-                    f'Include the original header file "{self.header_path.name}".',
-                    "Add necessary Godot includes (godot_cpp/classes/*, godot_cpp/core/class_db.hpp, etc.).",
-                    "Declare binding methods for all public methods from original classes.",
-                    "Convert C++ types to Godot equivalents (std::string -> String, etc.).",
-                    "Instead of String &, use simply String.",
-                    "Avoid generating methods for templates."
+                    "Create binding classes inheriting from RefCounted, using the prefix from config for class names.",
+                    f'Include the original header file "{self.header_path.name}" and necessary Godot includes (e.g. godot_cpp/classes/*, godot_cpp/core/class_db.hpp).',
+                    "Declare binding methods for all public methods from original classes, converting C++ types to Godot equivalents (e.g. std::string -> String, use String instead of String &).",
+                    "Do not generate methods for templates.",
                     "Add _bind_methods() declaration.",
-                    "Do NOT define anything in the header, leave that for the implementation file that is done after."
-                    "Protect the whole generated header file with a custom ifndef guard."
-                    "Do NOT add guards when including the original header or wrap the whole binding with an ifdef of the header file, use normal C++ conventions."
-                    "Enums must always be linked to a class, just like in the example, so create a dummy one if needed."
-                    "Convert constructors to methods called new_ and a implement the destructor too. The constructors are NOT static but they are bound statically within godot.",
-                    "Protect any wrapper class with the same preprocessor directives found in the original header.",
+                    "Do not define method implementations in the header; only declarations. Implementations go in the .cpp file.",
+                    "Wrap wrapper classes with the same preprocessor directives found in the original header, but do not include the original header's include guard. Only use preprocessor directives for platform-specific or similar conditions.",
+                    "Protect the generated header file with a custom ifndef guard. Do not add extra guards to includes or wrap the binding with ifdef of the header file.",
+                    "Always link enums to a class; create a dummy class if needed.",
+                    "Convert constructors to methods named new_, and implement the destructor. Constructors are not static but are bound statically within Godot.",
                     "Use a private pointer to the original C++ object.",
-                    "If a class is useless for whatever reason (i.e. no callable methods from Godot other than constructor), do NOT create a wrapper."
-                    "If you publish an enum and a method uses it, you should use it directly instead of int.",
-                    "Keep the API as close as possible to the original, only following conventions like snake case naming for methods and PascalCase for classes.",
-                    "Keep the documentation as is, unless there is an additional note important for these bindings.",
+                    "Do not create a wrapper for classes that have no callable methods from Godot other than the constructor.",
+                    "If you publish an enum and a method uses it, use the enum type directly instead of int.",
+                    "Follow Godot conventions: snake_case for methods, PascalCase for classes. Keep the API as close as possible to the original.",
+                    "Preserve documentation from the original header unless additional notes are needed for the bindings.",
                     # SPECIFIC TO OPENCASCADE (For testing, should be moved to user-defined rules)
-                    "Do NOT add any _HeaderFile include guards",  # It sometimes tries to disable all code with these...
+                    "Do NOT add any _HeaderFile include guards.",  # This may not be necessary anymore
                 ]
                 + self.lang.cfg.rules_h,
             )
@@ -182,15 +177,13 @@ class LangToGodotGenStep(LangToGenStep):
                 description="binding implementation file",
                 rules=[
                     "Include the binding header file.",
-                    "Implement all methods by converting types and calling the original methods.",
-                    "Implement _bind_methods() to register all public methods. Remember to always perform a cast for the method type to avoid overload resolution errors.",
-                    "Catch all exceptions and convert to helpful and safe errors."
-                    "Use ERR_PRINT_ED(m_msg) macros. There is also ERR_FAIL_NULL_V_MSG(m_param, m_retval, m_msg), ERR_FAIL_COND_V_MSG(m_cond, m_retval, m_msg) and similar that should be used where appropriate.",
-                    "Delegate all method calls to the original C++ object. Only do minimal conversions of argument and return types when required, for a close to original API binding.",
-                    "VariantInternal::get_packed_byte_array does not exist, use VariantInternal::get_byte_array instead.",
-                    "Protect any wrapper class with the same preprocessor directives found in the original header."
+                    "Implement all declared methods by converting types and delegating calls to the original C++ object. Only perform minimal conversions as needed.",
+                    "Implement _bind_methods() to register all public methods, always casting method types to avoid overload resolution errors.",
+                    "Catch all exceptions and convert them to safe, helpful errors using ERR_PRINT_ED(m_msg) and related macros (ERR_FAIL_NULL_V_MSG, ERR_FAIL_COND_V_MSG, etc.) where appropriate.",
+                    "Use VariantInternal::get_byte_array instead of get_packed_byte_array.",
+                    "Protect wrapper classes with the same preprocessor directives as in the original header.",
                     # SPECIFIC TO OPENCASCADE (For testing, should be moved to user-defined rules)
-                    "The exception hierarchy for OpenCASCADE uses Standard_Failure from Standard_Failure.hxx",
+                    "For OpenCASCADE: use Standard_Failure from Standard_Failure.hxx for exception hierarchy.",
                 ]
                 + self.lang.cfg.rules_cpp,
             )
@@ -201,14 +194,10 @@ class LangToGodotGenStep(LangToGenStep):
                 lang="xml",
                 description="documentation file",
                 rules=[
-                    "Follow the exact structure and tags from the Godot example documentation.",
-                    "Document all classes and methods from the binding header.",
-                    "Use <class>, <method>, <property>, and other relevant tags.",
-                    "Include parameter and return value documentation where applicable.",
-                    "Ensure the XML is well-formed and valid according to Godot's documentation.",
-                    "The documentation should, for the most part, be the same as the one provided by the original header.",
-                    "You should also include any relevant notes or warnings related to this binding as needed.",
-                    "Document the original C++ classes and methods that are being bound.",
+                    "Follow the structure and tags from the Godot example documentation (e.g. <class>, <method>, <property>).",
+                    "Document all classes and methods from the binding header, including parameters and return values.",
+                    "Ensure the XML is well-formed and valid according to Godot's documentation requirements.",
+                    "Base documentation on the original header, adding relevant notes or warnings for the binding as needed.",
                 ]
                 + self.lang.cfg.rules_xml,
             )
@@ -220,8 +209,8 @@ class LangToGodotGenStep(LangToGenStep):
                 description="register types file",
                 rules=[
                     f"Include the newly created binding header file {self.output_path_for_step(GodotGenStep.HEADER).name}.",
-                    "Add the classes of the provided header bindings using the correct macros.",
-                    "Do not remove anything even if you don't recognize the other headers or classes, only add lines.",
+                    "Add all binding classes using the correct Godot macros.",
+                    "Only add lines for new bindings; do not remove or modify unrelated headers or classes.",
                 ],
             )
         else:
