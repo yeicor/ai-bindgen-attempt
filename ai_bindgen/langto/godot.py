@@ -197,14 +197,15 @@ class LangToGodotGenStep(LangToGenStep):
                     f'All generated types should have the "{self.lang.cfg.prefix}" prefix exactly to avoid name clashes.',
                     "godot_cpp/variant/float.hpp and godot_cpp/variant/int.hpp do not exist and are not needed to work with those."
                     "Avoid generating enums for macros like TRUE_ and FALSE_, unless they are clearly intended to be enums."
-                    "Convert constructors to methods named new_, and implement the destructor. Constructors are not static but are bound statically within Godot.",
+                    "Convert constructors to methods named new, and implement the destructor. Constructors are not static but are bound statically within Godot.",
                     "Use a private pointer to the original C++ object.",
+                    "Only variants or other wrapped objects can be passed through the generated interface."
                     "Do not create a wrapper for classes that have no callable methods from Godot other than the constructor.",
                     "If you publish an enum and a method uses it, use the enum type directly instead of int.",
                     "Follow Godot conventions: snake_case for methods, PascalCase for classes. Keep the API as close as possible to the original.",
                     "Preserve documentation from the original header unless additional notes are needed for the bindings.",
                     # SPECIFIC TO OPENCASCADE (For testing, should be moved to user-defined rules)
-                    "Do NOT add any _HeaderFile include guards.",  # This may not be necessary anymore
+                    "Only write wrappers for types marked with Standard_EXPORT or similar macros.",
                 ]
                 + self.lang.cfg.rules_h,
             )
@@ -282,6 +283,8 @@ class LangToGodotGenStep(LangToGenStep):
                 break
         return self.chat_history
 
+    _already_generated_register_types = False
+
     def check_code_valid_and_get_next_step(
         self, generated_code: str
     ) -> Optional[LangToGenStep]:
@@ -305,6 +308,10 @@ class LangToGodotGenStep(LangToGenStep):
             logger.info(
                 f"Generated empty {_register_types_cpp_path} and {_register_types_h_path} as they did not exist."
             )
+            assert (
+                not self._already_generated_register_types
+            ), "Should only generate once"
+            self._already_generated_register_types = True
 
         # Record the response in the chat history for context
         self.chat_history.append(
@@ -342,10 +349,6 @@ class LangToGodotGenStep(LangToGenStep):
         return self.delta_step(delta_step, keep_diagnostics=delta_step <= 0)
 
     def _is_code_valid(self, generated_code: str) -> bool:
-        # Reduce cyclomatic complexity by splitting into helper methods
-        self.output_path.write_text(generated_code)
-        logger.debug(f"Wrote generated code to {self.output_path}")
-
         self.diagnostics = []
 
         if self.step in [
@@ -357,9 +360,18 @@ class LangToGodotGenStep(LangToGenStep):
         elif self.step == GodotGenStep.XML_DOC:
             self._validate_xml_code(generated_code)
 
-        logger.info("Diagnostics: " + str(self.diagnostics))
+        logger.info(
+            "Diagnostics: "
+            + "\n".join(
+                [str(d).replace("\\n", "\n")[:160] for d in self.diagnostics]
+            )
+        )
 
-        return len(self.diagnostics) == 0
+        is_valid = len(self.diagnostics) == 0
+        if is_valid:
+            self.output_path.write_text(generated_code)
+            logger.debug(f"Wrote generated code to {self.output_path}")
+        return is_valid
 
     def _validate_cpp_code(self, generated_code: str):
         if not generated_code.strip():
@@ -376,9 +388,19 @@ class LangToGodotGenStep(LangToGenStep):
 
         # Lastly, rebuild the project and report any errors on failure. FIXME: ignore warnings for now?
         if len(self.diagnostics) == 0:  # It is slow, so avoid if possible
+            old_code = (
+                self.output_path.read_text()
+                if self.output_path.exists()
+                else None
+            )
+            self.output_path.write_text(generated_code)
             bd = self.lang.cfg.build_diagnostic()
             if bd:
                 self.diagnostics.append(bd)
+            if old_code is not None:
+                self.output_path.write_text(old_code)
+            else:
+                self.output_path.unlink()
 
     def _validate_register_types_code(self, generated_code: str):
         prev_path = self.output_path_for_step(GodotGenStep.REGISTER_TYPES)
@@ -432,6 +454,12 @@ class LangToGodotGenStep(LangToGenStep):
         ):
             self.diagnostics.append(
                 "Imports for .h files are not allowed (except for gdextension_interface.h); only import the generated .hxx binding headers."
+            )
+
+        # Generic dumb error last
+        if len(generated_code) < len(prev_code):
+            self.diagnostics.append(
+                "Generated code is unexpectedly short, remember to include all previous content and only add new lines for new bindings."
             )
 
     def _validate_xml_code(self, generated_code: str):
