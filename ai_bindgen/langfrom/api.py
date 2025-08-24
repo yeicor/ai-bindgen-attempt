@@ -4,6 +4,7 @@ from pathlib import Path
 import threading
 from typing import Callable, Optional, Tuple, List, Iterator, Set, Dict
 import logging
+import glob
 
 logger = logging.getLogger(__name__)
 
@@ -162,8 +163,8 @@ class LangFrom:
 class LangFromConfig:
     """Configuration for the source language analysis."""
 
-    api_files: List[Path]
-    """List of API files to generate bindings for (e.g. C++ headers). If it is a directory, all files in it will be processed (not recursive)."""
+    api_files: List[str]
+    """List of API files to generate bindings for (e.g. C++ headers). Globbing is supported."""
 
     enabled: bool = True
     """Whether to enable this source language analysis (useful for automated CLI)."""
@@ -175,14 +176,13 @@ class LangFromConfig:
         """Return list of API files to process."""
         all_files: List[Path] = []
         for path in self.api_files:
-            if path.is_file():
-                all_files.append(path)
-            elif path.is_dir():
-                all_files.extend([p for p in path.iterdir() if p.is_file()])
-            else:
-                raise ValueError(
-                    f"API file path {path} is neither a file nor a directory."
-                )
+            all_files.extend(
+                [
+                    Path(p)
+                    for p in glob.glob(str(path), recursive=True)
+                    if Path(p).is_file()
+                ]
+            )
         if not all_files:
             raise ValueError("No API files found to process.")
         return all_files

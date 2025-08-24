@@ -10,7 +10,7 @@
     "python": "/home/yeicor/.cache/pypoetry/virtualenvs/ai-bindgen-suBussTI-py3.13/bin/python",
     "args": [
       "-v",
-      "--from-cpp.api-files=../../c_cpp/OpenCASCADE.gd/vcpkg/installed/x64-linux/include/opencascade/Standard.hxx",
+      "--from-cpp.api-files=../../c_cpp/OpenCASCADE.gd/vcpkg/installed/x64-linux/include/opencascade/*.hxx",
       "--from-cpp.api-files-allowlist=opencascade/.*\\.hxx$",
       "--from-cpp.clang-args=-DDEBUG_ENABLED -DDEBUG_METHODS_ENABLED -DGDEXTENSION -DHAVE_FREETYPE -DHAVE_OPENGL_EXT -DHAVE_RAPIDJSON -DHAVE_XLIB -DHOT_RELOAD_ENABLED -DLINUX_ENABLED -DOCC_CONVERT_SIGNALS -DOpenCASCADE_gd_EXPORTS -DTHREADS_ENABLED -DUNIX_ENABLED -I/home/yeicor/projects/c_cpp/OpenCASCADE.gd/godot-cpp/include -I/home/yeicor/projects/c_cpp/OpenCASCADE.gd/build/debug/godot-cpp/gen/include -I/home/yeicor/projects/c_cpp/OpenCASCADE.gd/godot-cpp/gdextension -isystem /home/yeicor/projects/c_cpp/OpenCASCADE.gd/build/debug/vcpkg_installed/x64-linux/include/opencascade -isystem /home/yeicor/projects/c_cpp/OpenCASCADE.gd/build/debug/vcpkg_installed/x64-linux/include -isystem /usr/lib/gcc/x86_64-pc-linux-gnu/15.1.1/include -std=gnu++17 -x c++",
       "--to-godot.output-dir=/home/yeicor/projects/c_cpp/OpenCASCADE.gd/src/ai_bindings2",

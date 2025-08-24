@@ -194,6 +194,7 @@ class LangToGodotGenStep(LangToGenStep):
                     "Wrap wrapper classes with the same preprocessor directives found in the original header, but do not include the original header's include guard. Only use preprocessor directives for platform-specific or similar conditions.",
                     "Protect the generated header file with a custom ifndef guard. Do not add extra guards to includes or wrap the binding with ifdef of the header file.",
                     "Always link enums to a class; create a dummy class if needed.",
+                    f'All generated types should have the "{self.lang.cfg.prefix}" prefix exactly to avoid name clashes.',
                     "godot_cpp/variant/float.hpp and godot_cpp/variant/int.hpp do not exist and are not needed to work with those."
                     "Avoid generating enums for macros like TRUE_ and FALSE_, unless they are clearly intended to be enums."
                     "Convert constructors to methods named new_, and implement the destructor. Constructors are not static but are bound statically within Godot.",
@@ -264,7 +265,7 @@ class LangToGodotGenStep(LangToGenStep):
         # Append the new user message for this step to the chat history
         self.chat_history.append({"role": "user", "content": raw_prompt})
         while True:  # Check the token count and trim history if needed
-            max_tokens = 128000
+            max_tokens = 100000
             total_tokens = 0
             for msg in self.chat_history:
                 text = msg.get("content", "")
@@ -356,11 +357,7 @@ class LangToGodotGenStep(LangToGenStep):
         elif self.step == GodotGenStep.XML_DOC:
             self._validate_xml_code(generated_code)
 
-        # Lastly, rebuild the project and report any errors on failure. FIXME: ignore warnings for now?
-        if len(self.diagnostics) == 0:  # It is slow, so avoid if possible
-            bd = self.lang.cfg.build_diagnostic()
-            if bd:
-                self.diagnostics.append(bd)
+        logger.info("Diagnostics: " + str(self.diagnostics))
 
         return len(self.diagnostics) == 0
 
@@ -368,67 +365,74 @@ class LangToGodotGenStep(LangToGenStep):
         if not generated_code.strip():
             self.diagnostics.append("Generated code is empty or not found")
 
-        if self.step in [
-            GodotGenStep.HEADER,
-            GodotGenStep.REGISTER_TYPES,
-        ]:
+        if self.step == GodotGenStep.HEADER:
             if not any(guard in generated_code for guard in ["#ifndef"]):
                 self.diagnostics.append(
                     "Header file missing include guards (use ifndef instead of pragma)"
                 )
 
         if self.step == GodotGenStep.REGISTER_TYPES:
-            missing_headers = self._validate_binding_headers_included(
-                generated_code
-            )
-            if missing_headers:
+            self._validate_register_types_code(generated_code)
+
+        # Lastly, rebuild the project and report any errors on failure. FIXME: ignore warnings for now?
+        if len(self.diagnostics) == 0:  # It is slow, so avoid if possible
+            bd = self.lang.cfg.build_diagnostic()
+            if bd:
+                self.diagnostics.append(bd)
+
+    def _validate_register_types_code(self, generated_code: str):
+        prev_path = self.output_path_for_step(GodotGenStep.REGISTER_TYPES)
+        assert prev_path.exists(), "Should exist as we created it if needed"
+        prev_code = prev_path.read_text()
+
+        def extract_includes(code):
+            return [
+                line.strip()
+                for line in code.splitlines()
+                if line.strip().startswith("#include")
+            ]
+
+        def extract_gdregister_lines(code):
+            return [
+                line.strip()
+                for line in code.splitlines()
+                if line.strip().startswith("GDREGISTER_")
+            ]
+
+        prev_includes = extract_includes(prev_code)
+        new_includes = extract_includes(generated_code)
+
+        prev_gdregister = extract_gdregister_lines(prev_code)
+        new_gdregister = extract_gdregister_lines(generated_code)
+
+        for incl in prev_includes:
+            if incl not in new_includes:
                 self.diagnostics.append(
-                    f"Missing includes for binding headers: {', '.join(missing_headers)}"
+                    f"Header include removed or modified: '{incl}' must remain unchanged."
                 )
 
-            prev_path = self.output_path_for_step(GodotGenStep.REGISTER_TYPES)
-            assert prev_path.exists(), "Should exist as we created it if needed"
-            prev_code = prev_path.read_text()
-
-            def extract_includes(code):
-                return [
-                    line.strip()
-                    for line in code.splitlines()
-                    if line.strip().startswith("#include")
-                ]
-
-            def extract_gdclass_lines(code):
-                return [
-                    line.strip()
-                    for line in code.splitlines()
-                    if line.strip().startswith("GDCLASS")
-                ]
-
-            prev_includes = extract_includes(prev_code)
-            new_includes = extract_includes(generated_code)
-
-            prev_gdclass = extract_gdclass_lines(prev_code)
-            new_gdclass = extract_gdclass_lines(generated_code)
-
-            for incl in prev_includes:
-                if incl not in new_includes:
-                    self.diagnostics.append(
-                        f"Header include removed or modified: '{incl}' must remain unchanged."
-                    )
-
-            for gdcl in prev_gdclass:
-                if gdcl not in new_gdclass:
-                    self.diagnostics.append(
-                        f"GDCLASS macro line removed or modified: '{gdcl}' must remain unchanged."
-                    )
-
-            expected_hxx = (
-                f'#include "{self.lang.cfg.prefix}register_types.hxx"'
-            )
-            if expected_hxx not in new_includes:
+        for gdcl in prev_gdregister:
+            if gdcl not in new_gdregister:
                 self.diagnostics.append(
-                    f"Missing import for new hxx file: '{expected_hxx}' must be included."
+                    f"GDREGISTER macro line removed or modified: '{gdcl}' must remain unchanged."
                 )
+
+        expected_hxx = f'#include "{self.lang.cfg.prefix}register_types.hxx"'
+        if expected_hxx not in new_includes:
+            self.diagnostics.append(
+                f"Missing import for new hxx file: '{expected_hxx}' must be included."
+            )
+
+        # No .h file imported
+        if any(
+            line.strip().startswith("#include")
+            and (line.strip().endswith('.h"') or line.strip().endswith(".h>"))
+            and ("gdextension_interface.h" not in line)
+            for line in new_includes
+        ):
+            self.diagnostics.append(
+                "Imports for .h files are not allowed (except for gdextension_interface.h); only import the generated .hxx binding headers."
+            )
 
     def _validate_xml_code(self, generated_code: str):
         if not generated_code.strip().startswith(
@@ -454,40 +458,16 @@ class LangToGodotGenStep(LangToGenStep):
         )
         if keep_diagnostics:
             new_step.diagnostics = self.diagnostics
-        print(
+        # Delete files if going back steps
+        for s in range(self.step.value, new_step.step.value, -1):
+            path_to_delete = self.output_path_for_step(GodotGenStep(s))
+            if path_to_delete.exists() and s != GodotGenStep.REGISTER_TYPES:
+                path_to_delete.unlink()
+                logger.info(f"Deleted {path_to_delete} due to going back step")
+        logger.debug(
             f"Moving to step {new_step.step.name} with num_attempts={new_step.num_attempts}"
         )
         return new_step
-
-    def _validate_binding_headers_included(
-        self, register_cpp_content: str
-    ) -> List[str]:
-        """Check that binding headers are included in register_types.cpp."""
-        output_dir = self.lang.cfg.output_dir
-        missing_headers = []
-
-        if not output_dir.exists():
-            return missing_headers
-
-        # Find all generated binding header files
-        for header_file in output_dir.glob(f"{self.lang.cfg.prefix}*.hxx"):
-            if header_file.name == "register_types.hxx":
-                continue
-
-            header_name = header_file.name
-            # Check if this header is included in the register_types.cpp content
-            include_patterns = [
-                f'#include "{header_name}"',
-                f"#include '{header_name}'",
-                f"#include <{header_name}>",
-            ]
-
-            if not any(
-                pattern in register_cpp_content for pattern in include_patterns
-            ):
-                missing_headers.append(header_name)
-
-        return missing_headers
 
 
 _initial_step_template = Template(
