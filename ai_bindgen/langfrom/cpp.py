@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from enum import Enum
 from mininterface._lib.auxiliary import Optional
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
@@ -10,6 +11,8 @@ from re import Pattern
 from ai_bindgen.langfrom.api import DependencyForest, LangFrom, LangFromConfig
 import shlex
 import re
+import pickle
+import hashlib
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,9 @@ class LangFromCpp(LangFrom):
     index: clang.cindex.Index
     """Clang index for parsing."""
 
+    cfg: "LangFromCppConfig"
+    """The original configuration object."""
+
     def __init__(self, config: "LangFromCppConfig"):
         self.api_files = config.files()
         self.api_files_allowlist = (
@@ -88,10 +94,63 @@ class LangFromCpp(LangFrom):
         )
         self.clang_args = shlex.split(config.clang_args)
         self.index = clang.cindex.Index.create()
+        self.ignore_cache = getattr(config, "ignore_cache", False)
+        self.cfg = config
+
+    def _config_hash(self):
+        relevant = (
+            tuple(str(p) for p in self.api_files),
+            (
+                self.api_files_allowlist.pattern
+                if self.api_files_allowlist
+                else None
+            ),
+            (
+                self.api_files_blocklist.pattern
+                if self.api_files_blocklist
+                else None
+            ),
+            tuple(self.clang_args),
+        )
+        return hashlib.sha256(repr(relevant).encode()).hexdigest()
 
     def find_dependency_trees(self, dependency_forest: DependencyForest):
+        cache_path = None
+        if self.cfg.cache_folder is not None:
+            cache_path = (
+                self.cfg.cache_folder
+                / f"cpp_dependency_cache_{self._config_hash()}.pkl"
+            )
+            # Try to load cache
+            if not self.ignore_cache and cache_path.exists():
+                try:
+                    with cache_path.open("rb") as f:
+                        dependency_map = pickle.load(f)
+                    logger.info("Restoring cached dependency_forest object")
+                    for k, v in dependency_map.items():
+                        dependency_forest.add(k, v)
+                    dependency_forest.mark_completed()
+                    return
+                except Exception as e:
+                    logger.warning(f"Failed to load cache: {e}")
+
+            logger.info(
+                f"No valid cpp dependency cache found at {cache_path}. Recomputing..."
+            )
+
+        self._find_dependency_trees(dependency_forest)
+
+        # Save cache
+        if cache_path is not None:
+            try:
+                with cache_path.open("wb") as f:
+                    pickle.dump(dependency_forest.dependency_map, f)
+                logger.info(f"Saved dependency cache to {cache_path}")
+            except Exception as e:
+                logger.warning(f"Failed to save cache: {e}")
+
+    def _find_dependency_trees(self, dependency_forest: DependencyForest):
         dependency_forest.length_hint = len(self.api_files)
-        # Heuristic: start with smallest files first, as they are more likely to be leaf nodes
         pending_files = PathListSortedByIncludes(
             [p.resolve() for p in self.api_files]
         )
@@ -104,6 +163,7 @@ class LangFromCpp(LangFrom):
             with logging_redirect_tqdm():
                 while pending_files:
                     header_path = pending_files.remove_smallest().resolve()
+                    logger.debug(f"Checking header: {header_path}")
                     pbar.update()
                     if header_path in processed_files:
                         continue  # Already processed
@@ -114,25 +174,22 @@ class LangFromCpp(LangFrom):
                         options=clang.cindex.TranslationUnit.PARSE_INCOMPLETE
                         | clang.cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES,
                     )
-                    # Check for parsing errors
-                    errors = list(
-                        [
-                            str(d)
-                            for d in tu.diagnostics
-                            # if d.severity == clang.cindex.Diagnostic.Error
-                        ]
-                    )
-                    if errors:
-                        logger.warning(
-                            f"Error parsing {header_path}: {errors} (skipping header)"
-                        )
-                        continue
+                    errors = list([str(d) for d in tu.diagnostics])
+                    if self.cfg.errors == HandleErrorsOption.stop:
+                        if errors:
+                            raise RuntimeError(
+                                f"Error parsing {header_path}: {errors}"
+                            )
+                    elif self.cfg.errors == HandleErrorsOption.log:
+                        if errors:
+                            logger.warning(
+                                f"Error parsing {header_path}: {errors} (skipping header)"
+                            )
+                            continue
 
                     includes: Set[Path] = set()
                     for inc in tu.get_includes():
-                        inc_path = Path(
-                            inc.include.name
-                        ).resolve()  # Absolute path for matching
+                        inc_path = Path(inc.include.name).resolve()
                         logger.debug(
                             f"Filtering {header_path}'s include: {inc_path}"
                         )
@@ -158,20 +215,22 @@ class LangFromCpp(LangFrom):
                         if inc_path not in processed_files:
                             if inc_path not in pending_files:
                                 pending_files.insert_sorted(inc_path)
-                                pbar.total += 1  # Account for newly added file
+                                pbar.total += 1
                                 dependency_forest.length_hint += 1
                                 pbar.refresh()
                     logger.debug(
-                        "Publishing dependencies for "
-                        + str(header_path)
-                        + ": "
-                        + str(includes)
-                        + " includes."
+                        f"Saving dependencies for {header_path}: {includes}"
                     )
                     dependency_forest.add(header_path, includes)
 
         pbar.close()
         dependency_forest.mark_completed()
+
+
+class HandleErrorsOption(Enum):
+    log = "log"
+    stop = "raise"
+    ignore = "ignore"
 
 
 @dataclass
@@ -188,6 +247,12 @@ class LangFromCppConfig(LangFromConfig):
 
     api_files_blocklist: Optional[str] = None
     """Regex pattern to exclude certain files when discovering dependencies for the given api_files (e.g. exclude system headers)."""
+
+    cache_folder: Optional[Path] = Path(".cpp_dep_cache/")
+    """Specify a custom cache folder. Defaults to the folder of the current directory."""
+
+    errors: HandleErrorsOption = HandleErrorsOption.log
+    """How to handle errors when parsing files. Options are: 'log' (default) to log and continue, 'raise' to raise an exception, 'ignore' to silently ignore."""
 
     def to_lang_from(self) -> LangFromCpp:
         return LangFromCpp(self)

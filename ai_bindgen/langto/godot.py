@@ -174,8 +174,7 @@ class LangToGodotGenStep(LangToGenStep):
             return self.lang.cfg.output_dir / (
                 self.lang.cfg.prefix + "register_types.cpp"
             )
-        else:
-            raise ValueError(f"Unknown step {self.step}")
+        raise ValueError(f"Unknown step: {step}")
 
     @cached_property
     def file_gen_config(self) -> FileGenerationConfig:
@@ -195,6 +194,7 @@ class LangToGodotGenStep(LangToGenStep):
                     "Wrap wrapper classes with the same preprocessor directives found in the original header, but do not include the original header's include guard. Only use preprocessor directives for platform-specific or similar conditions.",
                     "Protect the generated header file with a custom ifndef guard. Do not add extra guards to includes or wrap the binding with ifdef of the header file.",
                     "Always link enums to a class; create a dummy class if needed.",
+                    "godot_cpp/variant/float.hpp and godot_cpp/variant/int.hpp do not exist and are not needed to work with those."
                     "Avoid generating enums for macros like TRUE_ and FALSE_, unless they are clearly intended to be enums."
                     "Convert constructors to methods named new_, and implement the destructor. Constructors are not static but are bound statically within Godot.",
                     "Use a private pointer to the original C++ object.",
@@ -251,8 +251,7 @@ class LangToGodotGenStep(LangToGenStep):
                     "Only add lines for new bindings; do not remove or modify unrelated headers or classes.",
                 ],
             )
-        else:
-            raise ValueError(f"Unknown step {self.step}")
+        raise ValueError(f"Unknown step: {self.step}")
 
     def get_instructions(self) -> List[ChatCompletionMessageParam]:
         template_vars = {"config": self, "GO_BACK_STEP_CMD": GO_BACK_STEP_CMD}
@@ -264,6 +263,22 @@ class LangToGodotGenStep(LangToGenStep):
         )
         # Append the new user message for this step to the chat history
         self.chat_history.append({"role": "user", "content": raw_prompt})
+        while True:  # Check the token count and trim history if needed
+            max_tokens = 128000
+            total_tokens = 0
+            for msg in self.chat_history:
+                text = msg.get("content", "")
+                assert (
+                    isinstance(text, str) and text != ""
+                ), "Message content must be a non-empty string"
+                total_tokens += len(text) // 4 + 4  # Rough estimate
+            if total_tokens > max_tokens:
+                logger.warning(
+                    f"Chat history for {self.output_path} exceeds {max_tokens} tokens, trimming oldest messages."
+                )
+                self.chat_history.pop(0)
+            else:
+                break
         return self.chat_history
 
     def check_code_valid_and_get_next_step(
@@ -290,6 +305,15 @@ class LangToGodotGenStep(LangToGenStep):
                 f"Generated empty {_register_types_cpp_path} and {_register_types_h_path} as they did not exist."
             )
 
+        # Record the response in the chat history for context
+        self.chat_history.append(
+            {
+                "role": "assistant",
+                "content": f"```{self.file_gen_config.lang}\n{generated_code}\n```",
+            }
+        )
+
+        # Decide what to do next based on the generated code
         if GO_BACK_STEP_CMD in generated_code:
             # Allow the AI to go back to a previous step if it realizes something!
             logger.info(
@@ -317,51 +341,20 @@ class LangToGodotGenStep(LangToGenStep):
         return self.delta_step(delta_step, keep_diagnostics=delta_step <= 0)
 
     def _is_code_valid(self, generated_code: str) -> bool:
-        # Write the generated code to the appropriate file
+        # Reduce cyclomatic complexity by splitting into helper methods
         self.output_path.write_text(generated_code)
         logger.debug(f"Wrote generated code to {self.output_path}")
 
-        # Clear previous diagnostics
         self.diagnostics = []
 
-        # Check the diagnostics for C++ files using clang-based validation
         if self.step in [
             GodotGenStep.HEADER,
             GodotGenStep.IMPLEMENTATION,
             GodotGenStep.REGISTER_TYPES,
-        ]:  # C++ files
-            # Do basic C++ file validation
-            if not generated_code.strip():
-                self.diagnostics.append("Generated code is empty or not found")
-
-            # Check for basic C++ syntax rules
-            if self.step in [
-                GodotGenStep.HEADER,
-                GodotGenStep.REGISTER_TYPES,
-            ]:  # Header files
-                if not any(guard in generated_code for guard in ["#ifndef"]):
-                    self.diagnostics.append(
-                        "Header file missing include guards (use ifndef instead of pragma)"
-                    )
-
-            # For register_types.cpp, ensure binding headers are included
-            if self.step == GodotGenStep.REGISTER_TYPES:
-                missing_headers = self._validate_binding_headers_included(
-                    generated_code
-                )
-                if missing_headers:
-                    self.diagnostics.append(
-                        f"Missing includes for binding headers: {', '.join(missing_headers)}"
-                    )
-
-        # For XML files, do basic validation
+        ]:
+            self._validate_cpp_code(generated_code)
         elif self.step == GodotGenStep.XML_DOC:
-            if not generated_code.strip().startswith(
-                "<?xml"
-            ) and not generated_code.strip().startswith("<class"):
-                self.diagnostics.append(
-                    "Generated XML does not appear to be valid XML documentation"
-                )
+            self._validate_xml_code(generated_code)
 
         # Lastly, rebuild the project and report any errors on failure. FIXME: ignore warnings for now?
         if len(self.diagnostics) == 0:  # It is slow, so avoid if possible
@@ -371,11 +364,83 @@ class LangToGodotGenStep(LangToGenStep):
 
         return len(self.diagnostics) == 0
 
+    def _validate_cpp_code(self, generated_code: str):
+        if not generated_code.strip():
+            self.diagnostics.append("Generated code is empty or not found")
+
+        if self.step in [
+            GodotGenStep.HEADER,
+            GodotGenStep.REGISTER_TYPES,
+        ]:
+            if not any(guard in generated_code for guard in ["#ifndef"]):
+                self.diagnostics.append(
+                    "Header file missing include guards (use ifndef instead of pragma)"
+                )
+
+        if self.step == GodotGenStep.REGISTER_TYPES:
+            missing_headers = self._validate_binding_headers_included(
+                generated_code
+            )
+            if missing_headers:
+                self.diagnostics.append(
+                    f"Missing includes for binding headers: {', '.join(missing_headers)}"
+                )
+
+            prev_path = self.output_path_for_step(GodotGenStep.REGISTER_TYPES)
+            assert prev_path.exists(), "Should exist as we created it if needed"
+            prev_code = prev_path.read_text()
+
+            def extract_includes(code):
+                return [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith("#include")
+                ]
+
+            def extract_gdclass_lines(code):
+                return [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith("GDCLASS")
+                ]
+
+            prev_includes = extract_includes(prev_code)
+            new_includes = extract_includes(generated_code)
+
+            prev_gdclass = extract_gdclass_lines(prev_code)
+            new_gdclass = extract_gdclass_lines(generated_code)
+
+            for incl in prev_includes:
+                if incl not in new_includes:
+                    self.diagnostics.append(
+                        f"Header include removed or modified: '{incl}' must remain unchanged."
+                    )
+
+            for gdcl in prev_gdclass:
+                if gdcl not in new_gdclass:
+                    self.diagnostics.append(
+                        f"GDCLASS macro line removed or modified: '{gdcl}' must remain unchanged."
+                    )
+
+            expected_hxx = (
+                f'#include "{self.lang.cfg.prefix}register_types.hxx"'
+            )
+            if expected_hxx not in new_includes:
+                self.diagnostics.append(
+                    f"Missing import for new hxx file: '{expected_hxx}' must be included."
+                )
+
+    def _validate_xml_code(self, generated_code: str):
+        if not generated_code.strip().startswith(
+            "<?xml"
+        ) and not generated_code.strip().startswith("<class"):
+            self.diagnostics.append(
+                "Generated XML does not appear to be valid XML documentation"
+            )
+
     def delta_step(
         self, step_diff: int, keep_diagnostics: bool
     ) -> Optional["LangToGodotGenStep"]:
-        if step_diff == 0:
-            return self
         next_step_value = self.step.value + step_diff
         if next_step_value == GodotGenStep.REGISTER_TYPES.value + 1:
             return None
@@ -389,6 +454,9 @@ class LangToGodotGenStep(LangToGenStep):
         )
         if keep_diagnostics:
             new_step.diagnostics = self.diagnostics
+        print(
+            f"Moving to step {new_step.step.name} with num_attempts={new_step.num_attempts}"
+        )
         return new_step
 
     def _validate_binding_headers_included(
