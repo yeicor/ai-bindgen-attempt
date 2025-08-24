@@ -28,7 +28,7 @@ class AIConfig:
     seed: int = 42
     """Random seed for reproducibility"""
 
-    max_retries: int = 50
+    max_retries: int = 100
     """Maximum number of attempts for generating valid code for a single API file.
 
     Note that generators may require multiple fixed attempts per API file, e.g., when generating multiple files one per attempt."""

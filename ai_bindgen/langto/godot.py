@@ -29,7 +29,7 @@ class GodotGenStep(Enum):
 
 
 GO_BACK_STEP_CMD = "<GO_BACK>"  # Allows the AI to go back to a previous step if it realizes something was wrong
-GO_BACK_RESTART_MAX_ATTEMPTS = 3  # Max number of times the AI can retry the current step before forcing a restart with full context
+GO_BACK_RESTART_MAX_ATTEMPTS = 6  # Max number of times the AI can retry the current step before forcing a restart with full context
 
 
 class LangToGodot(LangTo):
@@ -457,7 +457,7 @@ class LangToGodotGenStep(LangToGenStep):
             )
 
         # Generic dumb error last
-        if len(generated_code) < len(prev_code):
+        if len(generated_code) < len(prev_code) // 1.2:
             self.diagnostics.append(
                 "Generated code is unexpectedly short, remember to include all previous content and only add new lines for new bindings."
             )
@@ -489,7 +489,10 @@ class LangToGodotGenStep(LangToGenStep):
         # Delete files if going back steps
         for s in range(self.step.value, new_step.step.value, -1):
             path_to_delete = self.output_path_for_step(GodotGenStep(s))
-            if path_to_delete.exists() and s != GodotGenStep.REGISTER_TYPES:
+            if (
+                path_to_delete.exists()
+                and GodotGenStep(s) != GodotGenStep.REGISTER_TYPES
+            ):
                 path_to_delete.unlink()
                 logger.info(f"Deleted {path_to_delete} due to going back step")
         logger.debug(
