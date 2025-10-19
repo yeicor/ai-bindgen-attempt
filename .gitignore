@@ -1,4 +1,6 @@
 __pycache__/
 
 /generated_bindings/
-/.cpp_dep_cache/
+/.ai_bindgen.*/
+/typings/
+/.venv/

@@ -1,31 +1,25 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "ai-bindgen"
 version = "0.1.0"
-description = "Simple AI-powered Godot binding generator using OpenAI"
+description = "AI-powered binding generator using LLMs"
 authors = [{ name = "AI Bindgen" }]
 readme = "README.md"
-requires-python = ">=3.11,<4.0"
+requires-python = ">=3.11,<3.15"
 dependencies = [
-    "libclang>=18.1.1",
-    "click>=8.1.0",
-    "openai>=1.0.0",
-    "pydantic>=2.5.0",
-    "pyyaml>=6.0",
-    "mininterface[basic] (>=1.0.4,<2.0.0)",
-    "jinja2 (>=3.1.6,<4.0.0)",
+    "langchain (>=1,<=2)",
+    "pydantic-settings (>=2.0.3,<3.0.0)",
+    "langgraph (>=1,<=2)",
+    "langmem @ git+https://github.com/langchain-ai/langmem.git",
+    "tqdm (>=4.67.1,<5.0.0)",
+    "langchain-community (>=0.4,<0.5)",
+    "gpt4all (>=2.8.2,<3.0.0)",
+    "faiss-cpu (>=1.12.0,<2.0.0)",
+    "clang (>=20.1.5,<21.0.0)",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4.0", "black>=23.12.0", "mypy>=1.8.0"]
-
-[tool.black]
-line-length = 88
-
-[tool.mypy]
-python_version = "3.11"
-warn_return_any = true
-warn_unused_configs = true
+dev = ["pytest>=7.4.0"]
